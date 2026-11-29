@@ -30,11 +30,14 @@ from opentelemetry.instrumentation.pinecone.query_handlers import (
     set_query_response,
 )
 from opentelemetry.semconv.trace import SpanAttributes
+from opentelemetry.semconv._incubating.attributes import gen_ai_attributes
 from opentelemetry.semconv_ai import Meters, SpanAttributes as AISpanAttributes
 
 logger = logging.getLogger(__name__)
 
 _instruments = ("pinecone >= 5.1.0, <9",)
+
+INFERENCE_METHODS = ("embed", "rerank")
 
 WRAPPED_METHODS = [
     {
@@ -118,6 +121,49 @@ def _with_wrapper(func):
         return wrapper
 
     return _with_tracer
+
+
+def _wrap_inference(tracer, method):
+    def wrapper(wrapped, instance, args, kwargs):
+        if context_api.get_value(_SUPPRESS_INSTRUMENTATION_KEY):
+            return wrapped(*args, **kwargs)
+
+        with tracer.start_as_current_span(
+            f"pinecone.inference.{method}",
+            kind=SpanKind.CLIENT,
+            attributes={
+                gen_ai_attributes.GEN_AI_OPERATION_NAME: (
+                    gen_ai_attributes.GenAiOperationNameValues.EMBEDDINGS.value if method == "embed" else "rerank"
+                ),
+                gen_ai_attributes.GEN_AI_PROVIDER_NAME: "pinecone",
+                gen_ai_attributes.GEN_AI_REQUEST_MODEL: kwargs.get(
+                    "model", args[0] if args else None
+                ),
+            },
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                response = wrapped(*args, **kwargs)
+            except Exception as e:
+                span.set_attribute(ERROR_TYPE, e.__class__.__name__)
+                span.record_exception(e)
+                span.set_status(Status(StatusCode.ERROR, str(e)))
+                raise
+
+            if span.is_recording():
+                set_span_attribute(span, gen_ai_attributes.GEN_AI_RESPONSE_MODEL, response.model)
+                if method == "embed":
+                    set_span_attribute(
+                        span,
+                        gen_ai_attributes.GEN_AI_USAGE_INPUT_TOKENS,
+                        response.usage.total_tokens,
+                    )
+                span.set_status(Status(StatusCode.OK))
+
+            return response
+
+    return wrapper
 
 
 @_with_wrapper
@@ -226,6 +272,13 @@ class PineconeInstrumentor(BaseInstrumentor):
 
         tracer_provider = kwargs.get("tracer_provider")
         tracer = get_tracer(__name__, __version__, tracer_provider)
+        inference_class = type(pinecone.Pinecone(api_key="not-used").inference)
+        for method in INFERENCE_METHODS:
+            wrap_function_wrapper(
+                inference_class.__module__,
+                f"{inference_class.__name__}.{method}",
+                _wrap_inference(tracer, method),
+            )
         for wrapped_method in WRAPPED_METHODS:
             wrap_object = wrapped_method.get("object")
             wrap_method = wrapped_method.get("method")
@@ -302,6 +355,9 @@ class PineconeInstrumentor(BaseInstrumentor):
                     )
 
     def _uninstrument(self, **kwargs):
+        inference_class = type(pinecone.Pinecone(api_key="not-used").inference)
+        for method in INFERENCE_METHODS:
+            unwrap(f"{inference_class.__module__}.{inference_class.__name__}", method)
         for wrapped_method in WRAPPED_METHODS:
             wrap_object = wrapped_method.get("object")
             wrap_method_name = wrapped_method.get("method")
